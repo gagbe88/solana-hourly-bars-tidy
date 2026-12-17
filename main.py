@@ -11,6 +11,11 @@ it has been held a few bars. Sells are sent on the bar the decision is made and 
 matching buys on the next bar, because a sell's proceeds cannot fund a buy in the same
 reply. Orders decided during the warm up are skipped, symbols without a bar are left out
 of the ranking, and nothing is resized once it is held.
+
+A drawdown brake watches equity against its own high: once it is 10 percent below the high
+no new position is opened and only exits go out, and buying resumes after equity climbs
+back to within 5 percent of that high, so a bad stretch is spent in cash rather than in
+fresh positions.
 """
 
 import os
@@ -29,11 +34,15 @@ MIN_HOLD_BARS = 3
 STOP_LOSS_BPS = 9300
 MIN_BARS = 25
 HISTORY = 200
+BRAKE_DROP = 0.90
+BRAKE_RELEASE = 0.95
 
 closes = {}
 entry_bar = {}
 last_rebalance = -10**9
 pending = None
+peak_equity = 0
+halted = False
 
 
 def push(symbol, close, seen):
@@ -75,6 +84,21 @@ def score_of(hist):
     return blended / vol
 
 
+def brake(state):
+    """True while equity sits 10 percent or more under its high, with a 5 percent release."""
+    global peak_equity, halted
+    if state.equity > peak_equity:
+        peak_equity = state.equity
+    if peak_equity <= 0:
+        return False
+    if halted:
+        if state.equity * 100 >= peak_equity * int(BRAKE_RELEASE * 100):
+            halted = False
+    elif state.equity * 100 < peak_equity * int(BRAKE_DROP * 100):
+        halted = True
+    return halted
+
+
 def on_batch(state, batch):
     global last_rebalance, pending
     bars = {b["symbol"]: b for b in batch["bars"]}
@@ -114,8 +138,10 @@ def on_batch(state, batch):
                            "max_slippage_bps": MAX_SLIPPAGE_BPS})
             entry_bar.pop(symbol, None)
 
+    brake_on = brake(state)
+
     if pending is not None:
-        room = state.cash
+        room = 0 if brake_on else state.cash
         buys = []
         waiting = []
         for symbol in pending:
@@ -145,6 +171,8 @@ def on_batch(state, batch):
         last_rebalance = seq
         return orders
 
+    if brake_on:
+        return []
     if seq - last_rebalance < REBALANCE_BARS:
         return []
 
